@@ -35,6 +35,7 @@ type ImportVariant = {
 type ImportRow = ProductImportItem & {
   variants?: ImportVariant[];
   sourceInfo?: string;
+  sourceTotal?: number;
 };
 
 type Props = {
@@ -105,6 +106,9 @@ function groupItems(items: ImportRow[]) {
     grouped.set(code, {
       ...old,
       variants: undefined,
+      sourceTotal:
+        (old.sourceTotal ?? old.quantity * old.cost) +
+        (item.sourceTotal ?? item.quantity * item.cost),
       quantity: Math.round(quantity * 1000) / 1000,
       cost: (
         old.quantity * old.cost +
@@ -413,6 +417,7 @@ async function readXml(
       cost: chosen.cost,
       salePrice: 0,
       variants,
+      sourceTotal: lineTotal,
       sourceInfo:
         `${commercialQuantity} ${commercialUnit}` +
         ` = R$ ${lineTotal.toFixed(2)}`,
@@ -672,6 +677,37 @@ export default function ProductImportModal({
       !findProduct(item.code) && !(item.salePrice > 0)
     ))
       return Toast.error("Informe os preços de venda dos novos produtos.");
+
+    const invalidItem = items.find(item =>
+      !Number.isFinite(item.quantity) ||
+      item.quantity <= 0 ||
+      (item.unit === "unidade" &&
+        !Number.isInteger(item.quantity))
+    );
+
+    if (invalidItem) {
+      return Toast.error(
+        `Informe uma quantidade válida para ${invalidItem.name}. ` +
+        `Produtos por unidade exigem números inteiros.`
+      );
+    }
+
+    const belowCost = items.filter(item =>
+      !findProduct(item.code) &&
+      item.salePrice < item.cost
+    );
+
+    if (belowCost.length > 0) {
+      const names = belowCost
+        .map(item => item.name)
+        .join(", ");
+
+      if (!window.confirm(
+        "Existem produtos com preço de venda abaixo do custo:\n" +
+        names +
+        "\n\nDeseja continuar mesmo assim?"
+      )) return;
+    }
 
     setSaving(true);
 
@@ -1035,6 +1071,10 @@ export default function ProductImportModal({
                                 disabled={saving}
                                 onChange={event => update(index, {
                                   unit: event.target.value as ProductUnit,
+                                  sourceTotal:
+                                    item.sourceTotal ??
+                                    item.quantity * item.cost,
+                                  quantity: 0,
                                   salePrice: 0,
                                 })}
                               >
@@ -1049,27 +1089,39 @@ export default function ProductImportModal({
                                 type="number"
                                 min="0.001"
                                 step={item.unit === "unidade" ? "1" : "0.001"}
-                                value={item.quantity}
+                                value={item.quantity || ""}
+                                placeholder={
+                                  item.unit === "unidade"
+                                    ? "Total de peças recebidas"
+                                    : "Quantidade recebida"
+                                }
                                 disabled={saving}
                                 onChange={event => {
                                   const quantity =
                                     Number(event.target.value);
 
-                                  if (quantity > 0) {
-                                    update(index, {
-                                      quantity,
-                                      cost:
-                                        item.quantity * item.cost /
-                                        quantity,
-                                      salePrice: 0,
-                                    });
-                                  }
+                                  const total =
+                                    item.sourceTotal ??
+                                    item.quantity * item.cost;
+
+                                  update(index, {
+                                    sourceTotal: total,
+                                    quantity:
+                                      Number.isFinite(quantity)
+                                        ? quantity : 0,
+                                    cost:
+                                      quantity > 0
+                                        ? total / quantity : 0,
+                                    salePrice: 0,
+                                  });
                                 }}
                               />
 
                               <p className="mt-1 text-text-secondary">
-                                O custo será recalculado conforme
-                                a quantidade informada.
+                                {item.unit === "unidade"
+                                  ? "Informe o total de peças individuais recebidas, não o peso em kg."
+                                  : "Informe a quantidade na unidade selecionada."}
+                                {" O custo será recalculado automaticamente."}
                               </p>
                             </details>
 
