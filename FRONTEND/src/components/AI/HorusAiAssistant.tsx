@@ -7,10 +7,24 @@ import {
   Trash2,
 } from "lucide-react";
 import { aiService } from "@/services/api/aiService";
+import type { ProductDto } from "@/services/api/productService";
+
+import HorusAiPoster from "./HorusAiPoster";
+
+import {
+  type AiAction,
+  parseAction,
+  searchProducts,
+  productSummary,
+  parseMoney,
+  money,
+} from "./horusAiTools";
 
 type Message = {
   role: "user" | "assistant";
   text: string;
+  action?: AiAction;
+  products?: ProductDto[];
 };
 
 type Props = {
@@ -22,6 +36,8 @@ const shortcuts = [
   "Qual a diferença entre margem e markup?",
   "Como converter caixas em unidades?",
   "Como importar uma nota fiscal XML?",
+  "Consultar meu estoque",
+  "Criar um cartaz promocional",
 ];
 
 export default function HorusAiAssistant({
@@ -33,6 +49,12 @@ export default function HorusAiAssistant({
   const [consent, setConsent] = useState(false);
   const [error, setError] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
+
+  const [selectedPoster, setSelectedPoster] =
+    useState<{
+      product: ProductDto;
+      action: AiAction;
+    } | null>(null);
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const busy = useRef(false);
@@ -66,16 +88,88 @@ export default function HorusAiAssistant({
     ]);
 
     try {
+      // Memória temporária: somente perguntas recentes
+      // feitas pelo próprio usuário.
+      // Dados consultados do catálogo não são
+      // automaticamente enviados ao Gemini.
+      const previousQuestions = messages
+        .filter(message => message.role === "user")
+        .slice(-4)
+        .map(message => message.text)
+        .join("\\n")
+        .slice(-600);
+
+      const historyText = previousQuestions
+        ? `Perguntas anteriores:\\n${previousQuestions}\\n\\n`
+        : "";
+
+      const prompt =
+        text.length + historyText.length <= 2000
+          ? historyText + text
+          : text;
+
       const answer = await aiService.chat(
-        text,
+        prompt,
         page,
         consent
       );
 
-      setMessages(current => [
-        ...current,
-        { role: "assistant", text: answer },
-      ]);
+      const action = parseAction(answer);
+
+      if (!action) {
+        setMessages(current => [
+          ...current,
+          { role: "assistant", text: answer },
+        ]);
+      } else {
+        const products = await searchProducts(
+          action.product || ""
+        );
+
+        if (!products.length) {
+          setMessages(current => [
+            ...current,
+            {
+              role: "assistant",
+              text:
+                "Não encontrei o produto solicitado. " +
+                "Informe o nome ou o código de barras.",
+            },
+          ]);
+        } else {
+          const visible = products.slice(0, 30);
+
+          let result =
+            `${products.length} produto(s) encontrado(s).`;
+
+          if (
+            action.action === "poster" &&
+            products.length === 1
+          ) {
+            setSelectedPoster({
+              product: products[0],
+              action,
+            });
+
+            result =
+              "Cartaz preparado com os dados do produto. " +
+              "Confira o preço e a fotografia abaixo.";
+          } else if (action.action === "poster") {
+            result =
+              "Selecione o produto para gerar o cartaz.";
+          }
+
+          setMessages(current => [
+            ...current,
+            {
+              role: "assistant",
+              text: result,
+              action,
+              products: visible,
+            },
+          ]);
+        }
+      }
     } catch (err) {
       setError(
         err instanceof Error
@@ -107,7 +201,7 @@ export default function HorusAiAssistant({
       {open && (
         <section
           aria-label="Assistente Hórus AI"
-          className="card fixed bottom-4 right-4 z-[90] flex h-[640px] max-h-[85dvh] w-[calc(100%-2rem)] max-w-md flex-col overflow-hidden rounded-2xl border border-border-primary bg-bg-light shadow-2xl"
+          className="card fixed bottom-4 right-4 z-[90] flex h-[640px] max-h-[85dvh] w-[calc(100%-2rem)] max-w-xl flex-col overflow-hidden rounded-2xl border border-border-primary bg-bg-light shadow-2xl"
         >
           <header className="flex items-center gap-3 bg-indigo-600 p-4 text-white">
             <Sparkles size={26} />
@@ -126,6 +220,7 @@ export default function HorusAiAssistant({
               disabled={loading}
               onClick={() => {
                 setMessages([]);
+                setSelectedPoster(null);
                 setError("");
               }}
             >
@@ -193,8 +288,88 @@ export default function HorusAiAssistant({
                 }
               >
                 {message.text}
+
+                {message.products && (
+                  <div className="mt-3 space-y-2">
+                    {message.products.map(product => {
+                      const action = message.action;
+
+                      const cost = parseMoney(
+                        product.productUnitPrice
+                      );
+
+                      const sale =
+                        action?.price ??
+                        parseMoney(product.productSalePrice);
+
+                      const margin =
+                        sale > 0
+                          ? (sale - cost) / sale * 100
+                          : 0;
+
+                      return (
+                        <div
+                          key={product.id}
+                          className="space-y-2 rounded-lg border border-border-primary p-2"
+                        >
+                          <div className="whitespace-pre-wrap text-xs">
+                            {productSummary(product)}
+                          </div>
+
+                          {action?.action === "margin" && (
+                            <div className="text-xs">
+                              Preço analisado: {money(sale)}
+                              <br />
+                              Lucro bruto: {money(sale - cost)}
+                              <br />
+                              Margem: {margin.toFixed(2)}%
+                            </div>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => setSelectedPoster({
+                              product,
+                              action: {
+                                action: "poster",
+                                product: product.productName,
+                                price: action?.price,
+                                headline: action?.headline,
+                              },
+                            })}
+                            className="w-full rounded-lg border border-indigo-500 p-2 text-xs text-indigo-500"
+                          >
+                            Criar cartaz deste produto
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             ))}
+
+            {selectedPoster && (
+              <div className="space-y-2">
+                <HorusAiPoster
+                  key={
+                    selectedPoster.product.id +
+                    ":" + (selectedPoster.action.price ?? "")
+                  }
+                  product={selectedPoster.product}
+                  initialPrice={selectedPoster.action.price}
+                  initialHeadline={selectedPoster.action.headline}
+                />
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedPoster(null)}
+                  className="w-full rounded-lg border border-border-primary p-2 text-xs"
+                >
+                  Fechar editor do cartaz
+                </button>
+              </div>
+            )}
 
             {loading && (
               <div className="flex items-center gap-2 text-sm text-text-secondary">
