@@ -171,10 +171,43 @@ public class ProdutoAB(Connection connection)
         if (request.Items.Count == 0 || request.Items.Count > 1000)
             throw new InvalidOperationException("Quantidade de itens inválida.");
 
-        var supplierName = request.Fornecedor.Trim();
+        string Digits(string? value) =>
+            System.Text.RegularExpressions.Regex.Replace(
+                value ?? "", "[^0-9]", "");
 
-        if (supplierName.Length == 0 || supplierName.Length > 180)
-            throw new InvalidOperationException("Fornecedor inválido.");
+        string Limit(string? value, int max)
+        {
+            var result = (value ?? "").Trim();
+
+            if (result.Length > max)
+                throw new InvalidOperationException(
+                    "Um campo do fornecedor excede o tamanho permitido."
+                );
+
+            return result;
+        }
+
+        var supplierName = Limit(request.Fornecedor, 180);
+        var noteKey = request.ChaveNota ?? "";
+        var supplierCnpj = noteKey.Substring(6, 14);
+        var recipientCnpj = Digits(request.DestinatarioCnpj);
+        var supplierData = request.FornecedorDados;
+
+        if (recipientCnpj.Length != 14)
+            throw new InvalidOperationException(
+                "CNPJ do destinatário inválido."
+            );
+
+        if (supplierData is not null &&
+            Digits(supplierData.Cnpj) != supplierCnpj)
+            throw new InvalidOperationException(
+                "CNPJ do fornecedor não corresponde à chave da NF-e."
+            );
+
+        if (supplierCnpj == recipientCnpj)
+            throw new InvalidOperationException(
+                "Emitente e destinatário possuem o mesmo CNPJ."
+            );
 
         if (request.Items.GroupBy(
                 x => x.Code.Trim(),
@@ -206,21 +239,168 @@ public class ProdutoAB(Connection connection)
                     "Esta nota fiscal já foi importada nesta empresa."
                 );
 
-            await using var supplier = new NpgsqlCommand(
+
+            // O CompanyId vem exclusivamente da sessão autenticada.
+            // O CNPJ serve apenas para validar o destinatário da nota.
+            await using var company = new NpgsqlCommand(
                 """
-                SELECT Id FROM Fornecedores
-                WHERE CompanyId = @CompanyId
-                  AND (
-                    LOWER(TRIM(FantasyName)) = LOWER(@Name)
-                    OR LOWER(TRIM(CompanyName)) = LOWER(@Name)
-                  )
-                LIMIT 1;
+                SELECT Cnpj
+                FROM Empresas
+                WHERE Id = @CompanyId
+                FOR UPDATE;
                 """, db, tx);
 
-            supplier.Parameters.AddWithValue("CompanyId", companyId);
-            supplier.Parameters.AddWithValue("Name", supplierName);
+            company.Parameters.AddWithValue(
+                "CompanyId", companyId);
 
-            var supplierId = await supplier.ExecuteScalarAsync() as string;
+            var companyCnpj = Digits(
+                (await company.ExecuteScalarAsync())?.ToString()
+            );
+
+            if (companyCnpj != recipientCnpj)
+                throw new InvalidOperationException(
+                    "Esta nota fiscal pertence a outra empresa."
+                );
+
+            // Localiza o fornecedor pelo CNPJ normalizado.
+            await using var supplier = new NpgsqlCommand(
+                """
+                SELECT Id, FantasyName, CompanyName
+                FROM Fornecedores
+                WHERE CompanyId = @CompanyId
+                  AND REGEXP_REPLACE(
+                    Cnpj, '[^0-9]', '', 'g'
+                  ) = @Cnpj
+                FOR UPDATE;
+                """, db, tx);
+
+            supplier.Parameters.AddWithValue(
+                "CompanyId", companyId);
+
+            supplier.Parameters.AddWithValue(
+                "Cnpj", supplierCnpj);
+
+            string? supplierId = null;
+
+            await using (var reader =
+                await supplier.ExecuteReaderAsync())
+            {
+                if (await reader.ReadAsync())
+                {
+                    supplierId = reader.GetString(0);
+
+                    var fantasyName = reader.GetString(1);
+                    var companyName = reader.GetString(2);
+
+                    supplierName =
+                        string.IsNullOrWhiteSpace(fantasyName)
+                        ? companyName
+                        : fantasyName;
+
+                    if (await reader.ReadAsync())
+                        throw new InvalidOperationException(
+                            "Existem fornecedores duplicados com este CNPJ."
+                        );
+                }
+            }
+
+            // Fornecedor ainda não cadastrado.
+            if (supplierId is null)
+            {
+                var companyName = Limit(
+                    supplierData?.CompanyName ?? supplierName, 180);
+
+                var fantasyName = Limit(
+                    supplierData?.FantasyName, 180);
+
+                if (string.IsNullOrWhiteSpace(fantasyName))
+                    fantasyName = companyName;
+
+                if (companyName.Length < 3)
+                    throw new InvalidOperationException(
+                        "Informe a razão social do fornecedor ou utilize o XML."
+                    );
+
+                supplierId = $"fo-{Guid.NewGuid():N}";
+                supplierName = fantasyName;
+
+                var formattedCnpj =
+                    $"{supplierCnpj[..2]}." +
+                    $"{supplierCnpj.Substring(2, 3)}." +
+                    $"{supplierCnpj.Substring(5, 3)}/" +
+                    $"{supplierCnpj.Substring(8, 4)}-" +
+                    supplierCnpj.Substring(12, 2);
+
+                await using var createSupplier = new NpgsqlCommand(
+                    """
+                    INSERT INTO Fornecedores
+                    (
+                        Id, CompanyId, CompanyName, FantasyName,
+                        Cnpj, StateRegistration, Cep, City,
+                        State, Address, Neighborhood,
+                        StreetComplement, Number,
+                        Telephone, Email
+                    )
+                    VALUES
+                    (
+                        @Id, @CompanyId, @CompanyName, @FantasyName,
+                        @Cnpj, @StateRegistration, @Cep, @City,
+                        @State, @Address, @Neighborhood,
+                        @StreetComplement, @Number,
+                        @Telephone, @Email
+                    );
+                    """, db, tx);
+
+                createSupplier.Parameters.AddWithValue(
+                    "Id", supplierId);
+
+                createSupplier.Parameters.AddWithValue(
+                    "CompanyId", companyId);
+
+                createSupplier.Parameters.AddWithValue(
+                    "CompanyName", companyName);
+
+                createSupplier.Parameters.AddWithValue(
+                    "FantasyName", fantasyName);
+
+                createSupplier.Parameters.AddWithValue(
+                    "Cnpj", formattedCnpj);
+
+                createSupplier.Parameters.AddWithValue(
+                    "StateRegistration",
+                    Limit(supplierData?.StateRegistration, 60));
+
+                createSupplier.Parameters.AddWithValue(
+                    "Cep", Limit(supplierData?.Cep, 20));
+
+                createSupplier.Parameters.AddWithValue(
+                    "City", Limit(supplierData?.City, 120));
+
+                createSupplier.Parameters.AddWithValue(
+                    "State", Limit(supplierData?.State, 2));
+
+                createSupplier.Parameters.AddWithValue(
+                    "Address", Limit(supplierData?.Address, 180));
+
+                createSupplier.Parameters.AddWithValue(
+                    "Neighborhood",
+                    Limit(supplierData?.Neighborhood, 120));
+
+                createSupplier.Parameters.AddWithValue(
+                    "StreetComplement",
+                    Limit(supplierData?.StreetComplement, 180));
+
+                createSupplier.Parameters.AddWithValue(
+                    "Number", Limit(supplierData?.Number, 30));
+
+                createSupplier.Parameters.AddWithValue(
+                    "Telephone", Limit(supplierData?.Telephone, 30));
+
+                createSupplier.Parameters.AddWithValue(
+                    "Email", Limit(supplierData?.Email, 180));
+
+                await createSupplier.ExecuteNonQueryAsync();
+            }
 
             foreach (var item in request.Items.OrderBy(
                 x => x.Code, StringComparer.OrdinalIgnoreCase))

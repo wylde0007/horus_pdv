@@ -389,3 +389,8 @@ CREATE TABLE IF NOT EXISTS ProdutoImportacoes
     CreatedAt TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (CompanyId, ChaveNota)
 );
+
+
+ALTER TABLE Fornecedores
+ADD COLUMN IF NOT EXISTS StateRegistration
+VARCHAR(60) NOT NULL DEFAULT '';

@@ -40,6 +40,22 @@ export const productService = {
   async importInvoice(payload: {
     chaveNota: string;
     fornecedor: string;
+    destinatarioCnpj: string;
+    fornecedorDados?: {
+      cnpj: string;
+      companyName: string;
+      fantasyName: string;
+      stateRegistration: string;
+      cep: string;
+      city: string;
+      state: string;
+      address: string;
+      neighborhood: string;
+      streetComplement: string;
+      number: string;
+      telephone: string;
+      email: string;
+    };
     items: ProductImportItem[];
   }) {
     return apiRequest<number>(

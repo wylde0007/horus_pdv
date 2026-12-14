@@ -8,6 +8,35 @@ import {
 } from "@/services/api/productService";
 import { Toast } from "@/hooks/Dialog";
 
+type SupplierData = {
+  cnpj: string;
+  companyName: string;
+  fantasyName: string;
+  stateRegistration: string;
+  cep: string;
+  city: string;
+  state: string;
+  address: string;
+  neighborhood: string;
+  streetComplement: string;
+  number: string;
+  telephone: string;
+  email: string;
+};
+
+type ImportVariant = {
+  code: string;
+  unit: ProductUnit;
+  quantity: number;
+  cost: number;
+  label: string;
+};
+
+type ImportRow = ProductImportItem & {
+  variants?: ImportVariant[];
+  sourceInfo?: string;
+};
+
 type Props = {
   products: ProductDto[];
   suppliers: string[];
@@ -56,8 +85,8 @@ function productCode(
   return `${key.slice(6, 20)}:${supplierCode}`;
 }
 
-function groupItems(items: ProductImportItem[]) {
-  const grouped = new Map<string, ProductImportItem>();
+function groupItems(items: ImportRow[]) {
+  const grouped = new Map<string, ImportRow>();
 
   for (const item of items) {
     const code = item.code.toLowerCase();
@@ -75,7 +104,8 @@ function groupItems(items: ProductImportItem[]) {
 
     grouped.set(code, {
       ...old,
-      quantity,
+      variants: undefined,
+      quantity: Math.round(quantity * 1000) / 1000,
       cost: (
         old.quantity * old.cost +
         item.quantity * item.cost
@@ -86,7 +116,24 @@ function groupItems(items: ProductImportItem[]) {
   return Array.from(grouped.values());
 }
 
-async function readXml(file: File) {
+
+function tryUnit(value: string): ProductUnit | null {
+  try {
+    return parseUnit(value);
+  } catch {
+    return null;
+  }
+}
+
+function validBarcode(value: string) {
+  return /^(?:\d{8}|\d{12,14})$/.test(value)
+    && !/^0+$/.test(value);
+}
+
+async function readXml(
+  file: File,
+  products: ProductDto[]
+) {
   const text = await file.text();
 
   if (/<!DOCTYPE|<!ENTITY/i.test(text))
@@ -99,47 +146,286 @@ async function readXml(file: File) {
   if (xml.querySelector("parsererror"))
     throw new Error("Não foi possível ler o XML.");
 
-  const invoices = xml.getElementsByTagNameNS("*", "infNFe");
+  const invoices =
+    xml.getElementsByTagNameNS("*", "infNFe");
 
   if (invoices.length !== 1)
-    throw new Error("Selecione um XML contendo uma única NF-e.");
+    throw new Error(
+      "Selecione um XML contendo uma única NF-e."
+    );
 
   const invoice = invoices[0];
-  const key = (invoice.getAttribute("Id") || "").replace(/^NFe/, "");
+
+  const key = (
+    invoice.getAttribute("Id") || ""
+  ).replace(/^NFe/, "");
 
   if (!/^\d{44}$/.test(key))
     throw new Error("Chave da NF-e inválida.");
 
-  const emit = invoice.getElementsByTagNameNS("*", "emit")[0];
+  const protocol =
+    xml.getElementsByTagNameNS("*", "infProt")[0];
 
-  if (!emit)
-    throw new Error("Fornecedor não identificado.");
+  if (!protocol ||
+      !["100", "150"].includes(field(protocol, "cStat")) ||
+      field(protocol, "chNFe") !== key)
+    throw new Error(
+      "XML sem protocolo de autorização correspondente."
+    );
 
-  const supplier = field(emit, "xFant") || field(emit, "xNome");
+  const emit =
+    invoice.getElementsByTagNameNS("*", "emit")[0];
+
+  const dest =
+    invoice.getElementsByTagNameNS("*", "dest")[0];
+
+  if (!emit || !dest)
+    throw new Error(
+      "Emitente ou destinatário não identificado."
+    );
+
+  const address =
+    emit.getElementsByTagNameNS("*", "enderEmit")[0];
+
+  const addressField = (name: string) =>
+    address ? field(address, name) : "";
+
+  const supplierData: SupplierData = {
+    cnpj: field(emit, "CNPJ"),
+    companyName: field(emit, "xNome"),
+    fantasyName:
+      field(emit, "xFant") || field(emit, "xNome"),
+    stateRegistration: field(emit, "IE"),
+    cep: addressField("CEP"),
+    city: addressField("xMun"),
+    state: addressField("UF"),
+    address: addressField("xLgr"),
+    neighborhood: addressField("xBairro"),
+    streetComplement: addressField("xCpl"),
+    number: addressField("nro"),
+    telephone: addressField("fone"),
+    email: field(emit, "email"),
+  };
+
+  const recipientCnpj = field(dest, "CNPJ");
+
+  if (supplierData.cnpj !== key.slice(6, 20))
+    throw new Error("CNPJ do fornecedor inconsistente.");
+
+  if (!/^\d{14}$/.test(recipientCnpj))
+    throw new Error("CNPJ do destinatário inválido.");
 
   const items = Array.from(
     invoice.getElementsByTagNameNS("*", "det")
-  ).map((det): ProductImportItem => {
-    const prod = det.getElementsByTagNameNS("*", "prod")[0];
+  ).map((det): ImportRow => {
+    const prod =
+      det.getElementsByTagNameNS("*", "prod")[0];
 
     if (!prod)
-      throw new Error("Item inválido no XML.");
+      throw new Error("Produto inválido.");
+
+    const name = field(prod, "xProd");
+    const internalCode = field(prod, "cProd");
+
+    const commercialBarcode = field(prod, "cEAN");
+    const taxBarcode = field(prod, "cEANTrib");
+
+    const commercialUnit = field(prod, "uCom");
+    const taxUnit = field(prod, "uTrib");
+
+    const commercialQuantity = Number(
+      field(prod, "qCom")
+    );
+
+    const taxQuantity = Number(
+      field(prod, "qTrib")
+    );
+
+    const commercialCost = Number(
+      field(prod, "vUnCom")
+    );
+
+    const taxCost = Number(
+      field(prod, "vUnTrib")
+    );
+
+    const lineTotal = Number(field(prod, "vProd"));
+
+    const variants: ImportVariant[] = [];
+
+    const addVariant = (
+      barcode: string,
+      unit: ProductUnit | null,
+      quantity: number,
+      cost: number,
+      label: string
+    ) => {
+      if (!unit ||
+          !Number.isFinite(quantity) ||
+          !Number.isFinite(cost) ||
+          quantity <= 0 || cost <= 0) return;
+
+      if (unit === "unidade" &&
+          !Number.isInteger(quantity)) return;
+
+      if (Math.abs(quantity * 1000 -
+          Math.round(quantity * 1000)) > 0.000001)
+        return;
+
+      if (!Number.isFinite(lineTotal) ||
+          Math.abs(quantity * cost - lineTotal) > 0.10)
+        return;
+
+      const code = productCode(
+        barcode, internalCode, key
+      );
+
+      if (!variants.some(v =>
+        v.code === code &&
+        v.unit === unit &&
+        v.quantity === quantity
+      )) {
+        variants.push({
+          code,
+          unit,
+          quantity,
+          cost,
+          label,
+        });
+      }
+    };
+
+    const normalizedCommercial =
+      tryUnit(commercialUnit);
+
+    const normalizedTax =
+      tryUnit(taxUnit);
+
+    const packaged = !normalizedCommercial;
+
+    // Para caixas, pacotes e fardos, sugere a
+    // unidade tributável quando ela é suportada.
+    if (packaged) {
+      addVariant(
+        taxBarcode,
+        normalizedTax,
+        taxQuantity,
+        taxCost,
+        `Tributável: ${taxQuantity} ${taxUnit}`
+      );
+    }
+
+    addVariant(
+      commercialBarcode,
+      normalizedCommercial,
+      commercialQuantity,
+      commercialCost,
+      `Comercial: ${commercialQuantity} ${commercialUnit}`
+    );
+
+    addVariant(
+      taxBarcode,
+      normalizedTax,
+      taxQuantity,
+      taxCost,
+      `Tributável: ${taxQuantity} ${taxUnit}`
+    );
+
+    // Permite controlar a embalagem inteira
+    // como unidade, mediante conferência.
+    if (packaged &&
+        /^(CX|CAIXA|PCT|PC|PAC|FD|FARDO|DISPLAY|DP|KIT)$/i
+          .test(commercialUnit)) {
+      addVariant(
+        commercialBarcode,
+        "unidade",
+        commercialQuantity,
+        commercialCost,
+        `Embalagem inteira: ${commercialQuantity} ${commercialUnit}`
+      );
+    }
+
+    if (!variants.length)
+      throw new Error(
+        `Não foi possível converter a unidade de ${name}.`
+      );
+
+    const existingMatches = variants.filter(
+      variant => products.some(product =>
+        product.productCode.trim().toLowerCase() ===
+          variant.code.toLowerCase() &&
+        product.productUnit === variant.unit
+      )
+    );
+
+    const distinctMatches = new Set(
+      existingMatches.map(v =>
+        `${v.code.toLowerCase()}:${v.unit}`
+      )
+    );
+
+    if (distinctMatches.size > 1)
+      throw new Error(
+        `Mais de um cadastro corresponde a ${name}. Confira os códigos.`
+      );
+
+    const chosen =
+      existingMatches[0] ||
+      variants.find(v => products.some(p =>
+        p.productCode.toLowerCase() ===
+          v.code.toLowerCase()
+      )) ||
+      variants[0];
+
+    // Preserva o código tributável/comercial
+    // correspondente ao produto já cadastrado.
+    const alternateCodes = [
+      commercialBarcode, taxBarcode
+    ].filter(validBarcode);
+
+    for (const code of alternateCodes) {
+      if (code === chosen.code) continue;
+
+      const candidate = products.find(p =>
+        p.productCode.toLowerCase() ===
+          code.toLowerCase()
+      );
+
+      if (candidate && !variants.some(v =>
+        v.code === code &&
+        v.unit === candidate.productUnit
+      )) {
+        // Não converte entre unidades diferentes
+        // sem que o operador confira a quantidade.
+        variants.push({
+          ...chosen,
+          code,
+          label: `Vincular código ${code} — conferir unidade`,
+        });
+      }
+    }
 
     return {
-      code: productCode(
-        field(prod, "cEAN"),
-        field(prod, "cProd"),
-        key,
-      ),
-      name: field(prod, "xProd"),
-      unit: parseUnit(field(prod, "uCom")),
-      quantity: Number(field(prod, "qCom")),
-      cost: Number(field(prod, "vUnCom")),
+      code: chosen.code,
+      name,
+      unit: chosen.unit,
+      quantity: chosen.quantity,
+      cost: chosen.cost,
       salePrice: 0,
+      variants,
+      sourceInfo:
+        `${commercialQuantity} ${commercialUnit}` +
+        ` = R$ ${lineTotal.toFixed(2)}`,
     };
   });
 
-  return { key, supplier, items };
+  return {
+    key,
+    supplier: supplierData.fantasyName,
+    supplierData,
+    recipientCnpj,
+    items,
+  };
 }
 
 async function readPdf(file: File) {
@@ -247,7 +533,13 @@ async function readPdf(file: File) {
       "Layout do PDF não reconhecido ou arquivo digitalizado. Utilize o XML."
     );
 
-  return { key, supplier: "", items };
+  return {
+    key,
+    supplier: "",
+    supplierData: undefined,
+    recipientCnpj: "",
+    items,
+  };
 }
 
 export default function ProductImportModal({
@@ -256,7 +548,11 @@ export default function ProductImportModal({
   onClose,
   onSuccess,
 }: Props) {
-  const [items, setItems] = useState<ProductImportItem[]>([]);
+  const [items, setItems] = useState<ImportRow[]>([]);
+  const [supplierData, setSupplierData] =
+    useState<SupplierData | undefined>();
+  const [recipientCnpj, setRecipientCnpj] = useState("");
+  const [showExisting, setShowExisting] = useState(false);
   const [key, setKey] = useState("");
   const [supplier, setSupplier] = useState("");
   const [fileName, setFileName] = useState("");
@@ -279,6 +575,10 @@ export default function ProductImportModal({
     setItems([]);
     setKey("");
     setReviewed(false);
+    setSupplierData(undefined);
+    setRecipientCnpj("");
+    setSupplier("");
+    setFileName("");
 
     try {
       if (file.size > 20 * 1024 * 1024)
@@ -291,7 +591,7 @@ export default function ProductImportModal({
 
       const result = pdf
         ? await readPdf(file)
-        : await readXml(file);
+        : await readXml(file, products);
 
       const grouped = groupItems(result.items);
 
@@ -312,11 +612,10 @@ export default function ProductImportModal({
       setFileName(file.name);
       setIsPdf(pdf);
 
-      setSupplier(
-        suppliers.find(s =>
-          s.toLowerCase() === result.supplier.toLowerCase()
-        ) || ""
-      );
+      setSupplier(result.supplier);
+      setSupplierData(result.supplierData);
+      setRecipientCnpj(result.recipientCnpj);
+      setShowExisting(pdf);
 
     } catch (error) {
       Toast.error(
@@ -331,7 +630,7 @@ export default function ProductImportModal({
 
   const update = (
     index: number,
-    changes: Partial<ProductImportItem>
+    changes: Partial<ImportRow>
   ) => {
     setReviewed(false);
     setItems(current => current.map(
@@ -354,8 +653,17 @@ export default function ProductImportModal({
     if (isPdf && !reviewed)
       return Toast.error("Confira todos os itens do PDF.");
 
-    if (newCount > 0 && !supplier)
-      return Toast.error("Selecione o fornecedor.");
+    if (recipientCnpj.replace(/\D/g, "").length !== 14)
+      return Toast.error("Informe o CNPJ do destinatário.");
+
+    if (items.some(item => {
+      const existing = findProduct(item.code);
+      return existing &&
+        existing.productUnit !== item.unit;
+    }))
+      return Toast.error(
+        "Existe produto com unidade diferente. Confira as reposições."
+      );
 
     if (items.some(item =>
       !findProduct(item.code) && !(item.salePrice > 0)
@@ -367,8 +675,17 @@ export default function ProductImportModal({
     try {
       await productService.importInvoice({
         chaveNota: key,
-        fornecedor: supplier || "Reposição de estoque",
-        items,
+        fornecedor: supplier,
+        destinatarioCnpj: recipientCnpj,
+        fornecedorDados: supplierData,
+        items: items.map(item => ({
+          code: item.code,
+          name: item.name,
+          unit: item.unit,
+          quantity: item.quantity,
+          cost: item.cost,
+          salePrice: item.salePrice,
+        })),
       });
 
       setCompleted(true);
@@ -466,20 +783,94 @@ export default function ProductImportModal({
                 ))}
               </div>
 
-              <label className="block text-sm">
-                Fornecedor
-                <select
-                  className="mt-1 w-full rounded-lg border border-border-primary bg-transparent p-2"
-                  value={supplier}
+
+              <section className="rounded-xl border border-border-primary p-4 space-y-3">
+                <h3 className="font-semibold">
+                  Fornecedor da nota fiscal
+                </h3>
+
+                {supplierData ? (
+                  <>
+                    <p className="text-sm">
+                      {supplierData.companyName}
+                    </p>
+                    <p className="text-sm text-text-secondary">
+                      CNPJ: {supplierData.cnpj}
+                    </p>
+                    <p className="text-sm text-text-secondary">
+                      {supplierData.address}, {supplierData.number}
+                      {" - "}{supplierData.city}/{supplierData.state}
+                    </p>
+                    <p className="text-sm text-green-500">
+                      O fornecedor será localizado pelo CNPJ
+                      ou cadastrado automaticamente.
+                    </p>
+                  </>
+                ) : (
+                  <label className="block text-sm">
+                    Razão social do fornecedor
+                    <input
+                      className="mt-1 w-full rounded-lg border border-border-primary bg-transparent p-2"
+                      value={supplier}
+                      list="invoice-supplier-names"
+                      disabled={saving}
+                      placeholder="Preencha se for um fornecedor novo"
+                      onChange={event => {
+                        setSupplier(event.target.value);
+                        setReviewed(false);
+                      }}
+                    />
+                    <datalist id="invoice-supplier-names">
+                      {suppliers.map(name => (
+                        <option key={name} value={name} />
+                      ))}
+                    </datalist>
+                    <p className="mt-1 text-xs text-text-secondary">
+                      CNPJ identificado pela chave: {key.slice(6, 20)}
+                    </p>
+                  </label>
+                )}
+
+                <label className="block text-sm">
+                  CNPJ do destinatário
+                  <input
+                    className="mt-1 w-full rounded-lg border border-border-primary bg-transparent p-2"
+                    value={recipientCnpj}
+                    readOnly={!isPdf}
+                    disabled={saving}
+                    placeholder="CNPJ do destinatário da nota"
+                    onChange={event => {
+                      setRecipientCnpj(event.target.value);
+                      setReviewed(false);
+                    }}
+                  />
+                </label>
+              </section>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-semibold">
+                    {newCount > 0
+                      ? "Definir preços dos novos produtos"
+                      : "Reposição de estoque"}
+                  </h3>
+                  <p className="text-sm text-text-secondary">
+                    {items.length - newCount} produtos existentes
+                    terão apenas a quantidade atualizada.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  className="rounded-lg border border-border-primary px-3 py-2 text-sm"
                   disabled={saving}
-                  onChange={event => setSupplier(event.target.value)}
+                  onClick={() => setShowExisting(value => !value)}
                 >
-                  <option value="">Selecione o fornecedor</option>
-                  {suppliers.map(name => (
-                    <option key={name} value={name}>{name}</option>
-                  ))}
-                </select>
-              </label>
+                  {showExisting
+                    ? "Ocultar reposições"
+                    : "Conferir reposições"}
+                </button>
+              </div>
 
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
@@ -495,6 +886,11 @@ export default function ProductImportModal({
                   <tbody>
                     {items.map((item, index) => {
                       const existing = findProduct(item.code);
+
+                      if (
+                        existing && !showExisting &&
+                        existing.productUnit === item.unit
+                      ) return null;
 
                       return (
                         <tr
@@ -558,6 +954,104 @@ export default function ProductImportModal({
 
                           <td className="p-3">
                             +{item.quantity} {item.unit}
+
+                            {item.sourceInfo && (
+                              <p className="text-xs text-text-secondary">
+                                Compra: {item.sourceInfo}
+                              </p>
+                            )}
+
+                            {item.variants &&
+                              item.variants.length > 1 && (
+                              <select
+                                className="mt-2 w-full rounded border border-border-primary bg-transparent p-1 text-xs"
+                                value=""
+                                disabled={saving}
+                                onChange={event => {
+                                  if (event.target.value === "") return;
+
+                                  const variant = item.variants?.[
+                                    Number(event.target.value)
+                                  ];
+
+                                  if (variant) {
+                                    update(index, {
+                                      code: variant.code,
+                                      unit: variant.unit,
+                                      quantity: variant.quantity,
+                                      cost: variant.cost,
+                                      salePrice: 0,
+                                    });
+                                  }
+                                }}
+                              >
+                                <option value="">
+                                  Alterar unidade da nota
+                                </option>
+                                {item.variants.map((variant, i) => (
+                                  <option key={i} value={i}>
+                                    {variant.label}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+
+                            <details className="mt-2 text-xs">
+                              <summary className="cursor-pointer">
+                                Ajustar conversão
+                              </summary>
+
+                              <select
+                                className="mt-1 w-full rounded border border-border-primary bg-transparent p-1"
+                                value={item.unit}
+                                disabled={saving}
+                                onChange={event => update(index, {
+                                  unit: event.target.value as ProductUnit,
+                                  salePrice: 0,
+                                })}
+                              >
+                                <option value="unidade">Unidade</option>
+                                <option value="kg">Quilograma</option>
+                                <option value="g">Grama</option>
+                                <option value="mg">Miligrama</option>
+                              </select>
+
+                              <input
+                                className="mt-1 w-full rounded border border-border-primary bg-transparent p-1"
+                                type="number"
+                                min="0.001"
+                                step={item.unit === "unidade" ? "1" : "0.001"}
+                                value={item.quantity}
+                                disabled={saving}
+                                onChange={event => {
+                                  const quantity =
+                                    Number(event.target.value);
+
+                                  if (quantity > 0) {
+                                    update(index, {
+                                      quantity,
+                                      cost:
+                                        item.quantity * item.cost /
+                                        quantity,
+                                      salePrice: 0,
+                                    });
+                                  }
+                                }}
+                              />
+
+                              <p className="mt-1 text-text-secondary">
+                                O custo será recalculado conforme
+                                a quantidade informada.
+                              </p>
+                            </details>
+
+                            {existing &&
+                              existing.productUnit !== item.unit && (
+                              <p className="mt-1 text-xs text-red-500">
+                                Unidade cadastrada:
+                                {" "}{existing.productUnit}
+                              </p>
+                            )}
                           </td>
 
                           <td className="p-3">

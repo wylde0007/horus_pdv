@@ -1192,6 +1192,15 @@ export default function ProductRegisterPage() {
           onClose={() => setImportOpen(false)}
           onSuccess={async () => {
             setProducts(await productService.list());
+
+            const updatedSuppliers =
+              await supplierService.list();
+
+            setSupplierOptions(
+              updatedSuppliers
+                .map(item => item.fantasyName || item.companyName)
+                .filter(name => name.trim().length > 0)
+            );
           }}
         />
       )}
