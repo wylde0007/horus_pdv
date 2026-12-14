@@ -148,6 +148,279 @@ public class ProdutoAB(Connection connection)
         }
     }
 
+
+    public async Task<int> ImportarNotaAsync(
+        string companyId,
+        string userId,
+        string userName,
+        string userRole,
+        string requestId,
+        string ip,
+        HORUSPDV_API.Models.Requests.ProdutoImportacaoRequest request)
+    {
+        var br = System.Globalization.CultureInfo.GetCultureInfo("pt-BR");
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+
+        string Money(decimal value) => value.ToString("N2", br);
+        string Qty(decimal value) => value.ToString("0.###", inv);
+
+        if (!System.Text.RegularExpressions.Regex.IsMatch(
+            request.ChaveNota ?? "", @"^\d{44}$"))
+            throw new InvalidOperationException("Chave da nota fiscal inválida.");
+
+        if (request.Items.Count == 0 || request.Items.Count > 1000)
+            throw new InvalidOperationException("Quantidade de itens inválida.");
+
+        var supplierName = request.Fornecedor.Trim();
+
+        if (supplierName.Length == 0 || supplierName.Length > 180)
+            throw new InvalidOperationException("Fornecedor inválido.");
+
+        if (request.Items.GroupBy(
+                x => x.Code.Trim(),
+                StringComparer.OrdinalIgnoreCase
+            ).Any(g => g.Count() > 1))
+            throw new InvalidOperationException(
+                "Existem códigos repetidos na importação."
+            );
+
+        await using var db = await connection.OpenConnectionAsync();
+        await using var tx = await db.BeginTransactionAsync();
+
+        try
+        {
+            await using var invoice = new NpgsqlCommand(
+                """
+                INSERT INTO ProdutoImportacoes
+                    (CompanyId, ChaveNota, UserId)
+                VALUES (@CompanyId, @ChaveNota, @UserId)
+                ON CONFLICT (CompanyId, ChaveNota) DO NOTHING;
+                """, db, tx);
+
+            invoice.Parameters.AddWithValue("CompanyId", companyId);
+            invoice.Parameters.AddWithValue("ChaveNota", request.ChaveNota ?? "");
+            invoice.Parameters.AddWithValue("UserId", userId);
+
+            if (await invoice.ExecuteNonQueryAsync() == 0)
+                throw new InvalidOperationException(
+                    "Esta nota fiscal já foi importada nesta empresa."
+                );
+
+            await using var supplier = new NpgsqlCommand(
+                """
+                SELECT Id FROM Fornecedores
+                WHERE CompanyId = @CompanyId
+                  AND (
+                    LOWER(TRIM(FantasyName)) = LOWER(@Name)
+                    OR LOWER(TRIM(CompanyName)) = LOWER(@Name)
+                  )
+                LIMIT 1;
+                """, db, tx);
+
+            supplier.Parameters.AddWithValue("CompanyId", companyId);
+            supplier.Parameters.AddWithValue("Name", supplierName);
+
+            var supplierId = await supplier.ExecuteScalarAsync() as string;
+
+            foreach (var item in request.Items.OrderBy(
+                x => x.Code, StringComparer.OrdinalIgnoreCase))
+            {
+                var code = item.Code.Trim();
+                var name = item.Name.Trim();
+
+                if (code.Length == 0 || code.Length > 80 ||
+                    name.Length < 3 || name.Length > 180 ||
+                    item.Quantity <= 0 || item.Cost <= 0 ||
+                    decimal.Round(item.Cost, 2) <= 0 ||
+                    decimal.Round(item.Quantity, 3) != item.Quantity)
+                    throw new InvalidOperationException(
+                        $"Dados inválidos para o produto {name}."
+                    );
+
+                if (item.Unit is not ("unidade" or "kg" or "g" or "mg"))
+                    throw new InvalidOperationException(
+                        $"Unidade inválida: {name}."
+                    );
+
+                if (item.Unit == "unidade" &&
+                    decimal.Truncate(item.Quantity) != item.Quantity)
+                    throw new InvalidOperationException(
+                        $"Quantidade fracionada inválida: {name}."
+                    );
+
+                await using var select = new NpgsqlCommand(
+                    """
+                    SELECT Id, ProductName, ProductCode, ProductUnit,
+                           ProductQnt, ProductUnitPrice, ProductSalePrice
+                    FROM Produtos
+                    WHERE CompanyId = @CompanyId
+                      AND LOWER(ProductCode) = LOWER(@Code)
+                    FOR UPDATE;
+                    """, db, tx);
+
+                select.Parameters.AddWithValue("CompanyId", companyId);
+                select.Parameters.AddWithValue("Code", code);
+
+                string? id = null;
+                string oldQty = "0";
+                string oldCost = "0,00";
+                string oldSale = "0,00";
+                string oldUnit = "";
+                string oldName = name;
+                string oldCode = code;
+
+                await using (var reader = await select.ExecuteReaderAsync())
+                {
+                    if (await reader.ReadAsync())
+                    {
+                        id = reader.GetString(0);
+                        oldName = reader.GetString(1);
+                        oldCode = reader.GetString(2);
+                        oldUnit = reader.GetString(3);
+                        oldQty = reader.GetString(4);
+                        oldCost = reader.GetString(5);
+                        oldSale = reader.GetString(6);
+
+                        if (await reader.ReadAsync())
+                            throw new InvalidOperationException(
+                                $"Código ambíguo: {code}."
+                            );
+                    }
+                }
+
+                if (id is not null)
+                {
+                    if (oldUnit != item.Unit)
+                        throw new InvalidOperationException(
+                            $"Unidade diferente da cadastrada: {name}."
+                        );
+
+                    if (!decimal.TryParse(
+                            oldQty.Replace(",", "."),
+                            System.Globalization.NumberStyles.Number,
+                            inv, out var currentQty) ||
+                        !decimal.TryParse(
+                            oldCost,
+                            System.Globalization.NumberStyles.Number,
+                            br, out var currentCost))
+                        throw new InvalidOperationException(
+                            $"Estoque ou custo inválido: {oldName}."
+                        );
+
+                    var nextQty = currentQty + item.Quantity;
+
+                    await using var update = new NpgsqlCommand(
+                        """
+                        UPDATE Produtos
+                        SET ProductQnt = @Quantity,
+                            TotalPriceOnProduct = @Total
+                        WHERE CompanyId = @CompanyId AND Id = @Id;
+                        """, db, tx);
+
+                    update.Parameters.AddWithValue("Quantity", Qty(nextQty));
+                    update.Parameters.AddWithValue("Total", Money(nextQty * currentCost));
+                    update.Parameters.AddWithValue("CompanyId", companyId);
+                    update.Parameters.AddWithValue("Id", id);
+
+                    await update.ExecuteNonQueryAsync();
+
+                    await RegistrarHistoricoAsync(db, tx, new ProdutoHistoricoAD
+                    {
+                        Id = $"ph-{Guid.NewGuid():N}",
+                        CompanyId = companyId,
+                        ProductId = id,
+                        ProductCode = oldCode,
+                        ProductName = oldName,
+                        UserId = userId,
+                        UserName = userName,
+                        UserRole = userRole,
+                        ProductQntAntes = oldQty,
+                        ProductQntDepois = Qty(nextQty),
+                        ProductUnitPriceAntes = oldCost,
+                        ProductUnitPriceDepois = oldCost,
+                        ProductSalePriceAntes = oldSale,
+                        ProductSalePriceDepois = oldSale,
+                        ChangedFields = "ProductQnt",
+                        RequestId = requestId,
+                        Ip = ip
+                    });
+                }
+                else
+                {
+                    if (item.SalePrice <= 0 ||
+                        decimal.Round(item.SalePrice, 2) <= 0)
+                        throw new InvalidOperationException(
+                            $"Informe o preço de venda de {name}."
+                        );
+
+                    if (supplierId is null)
+                        throw new InvalidOperationException(
+                            "Selecione um fornecedor cadastrado."
+                        );
+
+                    id = $"pr-{Guid.NewGuid():N}";
+
+                    await using var insert = new NpgsqlCommand(
+                        """
+                        INSERT INTO Produtos
+                        (Id, CompanyId, ProductName, ProductCode,
+                         ProductSupplier, SupplierId, ProductUnit,
+                         ProductQnt, ProductUnitPrice,
+                         ProductSalePrice, TotalPriceOnProduct)
+                        VALUES
+                        (@Id, @CompanyId, @Name, @Code,
+                         @Supplier, @SupplierId, @Unit,
+                         @Quantity, @Cost, @SalePrice, @Total);
+                        """, db, tx);
+
+                    insert.Parameters.AddWithValue("Id", id);
+                    insert.Parameters.AddWithValue("CompanyId", companyId);
+                    insert.Parameters.AddWithValue("Name", name);
+                    insert.Parameters.AddWithValue("Code", code);
+                    insert.Parameters.AddWithValue("Supplier", supplierName);
+                    insert.Parameters.AddWithValue("SupplierId", supplierId);
+                    insert.Parameters.AddWithValue("Unit", item.Unit);
+                    insert.Parameters.AddWithValue("Quantity", Qty(item.Quantity));
+                    insert.Parameters.AddWithValue("Cost", Money(item.Cost));
+                    insert.Parameters.AddWithValue("SalePrice", Money(item.SalePrice));
+                    insert.Parameters.AddWithValue("Total",
+                        Money(item.Quantity * decimal.Round(item.Cost, 2)));
+
+                    await insert.ExecuteNonQueryAsync();
+
+                    await RegistrarHistoricoAsync(db, tx, new ProdutoHistoricoAD
+                    {
+                        Id = $"ph-{Guid.NewGuid():N}",
+                        CompanyId = companyId,
+                        ProductId = id,
+                        ProductCode = code,
+                        ProductName = name,
+                        UserId = userId,
+                        UserName = userName,
+                        UserRole = userRole,
+                        ProductQntAntes = "0",
+                        ProductQntDepois = Qty(item.Quantity),
+                        ProductUnitPriceAntes = "0,00",
+                        ProductUnitPriceDepois = Money(item.Cost),
+                        ProductSalePriceAntes = "0,00",
+                        ProductSalePriceDepois = Money(item.SalePrice),
+                        ChangedFields = "ProductQnt,ProductUnitPrice,ProductSalePrice",
+                        RequestId = requestId,
+                        Ip = ip
+                    });
+                }
+            }
+
+            await tx.CommitAsync();
+            return request.Items.Count;
+        }
+        catch
+        {
+            await tx.RollbackAsync();
+            throw;
+        }
+    }
+
     private static async Task RegistrarHistoricoAsync(
         NpgsqlConnection db,
         NpgsqlTransaction transaction,

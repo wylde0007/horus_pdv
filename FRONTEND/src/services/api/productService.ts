@@ -27,7 +27,29 @@ export type ProductDto = {
 
 export type ProductPayload = Omit<ProductDto, "id">;
 
+export type ProductImportItem = {
+  code: string;
+  name: string;
+  unit: ProductUnit;
+  quantity: number;
+  cost: number;
+  salePrice: number;
+};
+
 export const productService = {
+  async importInvoice(payload: {
+    chaveNota: string;
+    fornecedor: string;
+    items: ProductImportItem[];
+  }) {
+    return apiRequest<number>(
+      `${PRODUTO_API_URL}/importar-nota`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
   async list() {
     const response = await apiRequest<ProductDto[]>(PRODUTO_API_URL);
     return response.data ?? [];

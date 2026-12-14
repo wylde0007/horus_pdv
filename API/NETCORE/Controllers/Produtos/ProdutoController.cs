@@ -16,6 +16,7 @@ namespace HORUSPDV_API.Controllers.Produtos;
 [Route("api/[controller]")]
 public class ProdutoController(
     IProdutoService produtoService,
+    HORUSPDV_API.Repositories.DatabaseAccess.ProdutoAB produtoAB,
     HorusSecurityOptions securityOptions
 ) : ControllerBase
 {
@@ -133,6 +134,55 @@ public class ProdutoController(
         }
 
         return Ok(new ApiResponse<object> { Success = true, Message = "Produto removido com sucesso." });
+    }
+
+
+    [HttpPost("importar-nota")]
+    public async Task<IActionResult> ImportarNota(
+        [FromBody] ProdutoImportacaoRequest request)
+    {
+        var user = GetCurrentUser();
+
+        if (user is null)
+            return Unauthorized();
+
+        if (!string.Equals(
+            user.Role?.Trim(),
+            "administrador",
+            StringComparison.OrdinalIgnoreCase))
+            return StatusCode(403, new ApiResponse<object>
+            {
+                Success = false,
+                Message = "Somente administradores podem importar estoque."
+            });
+
+        try
+        {
+            var count = await produtoAB.ImportarNotaAsync(
+                user.CompanyId,
+                user.Id,
+                user.Name,
+                user.Role ?? "",
+                HttpContext.Items["RequestId"]?.ToString() ?? "",
+                HorusClientIpResolver.Resolve(HttpContext, securityOptions),
+                request
+            );
+
+            return Ok(new ApiResponse<int>
+            {
+                Success = true,
+                Message = "Nota fiscal importada com sucesso.",
+                Data = count
+            });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new ApiResponse<object>
+            {
+                Success = false,
+                Message = ex.Message
+            });
+        }
     }
 
     private AuthenticatedUser? GetCurrentUser()

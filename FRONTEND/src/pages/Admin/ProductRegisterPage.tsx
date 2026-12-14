@@ -7,6 +7,7 @@
 import { Pencil, Plus, Search, Trash2, X } from "lucide-react";
 import { type ClipboardEvent, type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import PageHeader from "@/components/Admin/PageHeader";
+import ProductImportModal from "@/components/Admin/ProductImportModal";
 import RowActionsMenu from "@/components/Admin/RowActionsMenu";
 import { SearchableSelectField } from "@/components/Form";
 import LoadingButton from "@/components/Loading/LoadingButton";
@@ -741,6 +742,7 @@ function ProductFormDrawer({
 }
 
 export default function ProductRegisterPage() {
+  const [importOpen, setImportOpen] = useState(false);
   const statusDialog = useStatusDialog();
   const canEditStockAndPrices =
     getStoredAuthUser()?.role?.trim().toLowerCase() === "administrador";
@@ -1019,10 +1021,21 @@ export default function ProductRegisterPage() {
         title="Cadastro de Produto"
         description="Cadastro e manutenção de produtos com os campos do sistema legado."
         action={
-          <button type="button" onClick={openCreateDrawer} className="btn-primary inline-flex items-center gap-2">
-            <Plus size={16} />
-            Novo produto
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {canEditStockAndPrices && (
+              <button
+                type="button"
+                onClick={() => setImportOpen(true)}
+                className="rounded-lg border border-border-primary px-4 py-2 text-sm font-medium"
+              >
+                Importar nota fiscal
+              </button>
+            )}
+            <button type="button" onClick={openCreateDrawer} className="btn-primary inline-flex items-center gap-2">
+              <Plus size={16} />
+              Novo produto
+            </button>
+          </div>
         }
       />
 
@@ -1172,6 +1185,16 @@ export default function ProductRegisterPage() {
         supplierOptions={supplierOptions}
         onCreateSupplier={handleCreateSupplier}
       />
+      {importOpen && (
+        <ProductImportModal
+          products={products}
+          suppliers={supplierOptions}
+          onClose={() => setImportOpen(false)}
+          onSuccess={async () => {
+            setProducts(await productService.list());
+          }}
+        />
+      )}
       {statusDialog.Dialog}
     </PageLayout>
   );

@@ -379,3 +379,13 @@ SET FantasyName = EXCLUDED.FantasyName,
     EmailSmtpEnableSsl = true,
     EmailSmtpFromEmail = CASE WHEN Empresas.EmailSmtpFromEmail = '' THEN EXCLUDED.EmailSmtpFromEmail ELSE Empresas.EmailSmtpFromEmail END,
     EmailSmtpFromName = CASE WHEN Empresas.EmailSmtpFromName = '' THEN EXCLUDED.EmailSmtpFromName ELSE Empresas.EmailSmtpFromName END;
+
+
+CREATE TABLE IF NOT EXISTS ProdutoImportacoes
+(
+    CompanyId VARCHAR(40) NOT NULL,
+    ChaveNota VARCHAR(44) NOT NULL,
+    UserId VARCHAR(40) NOT NULL,
+    CreatedAt TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (CompanyId, ChaveNota)
+);
