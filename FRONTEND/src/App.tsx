@@ -5,6 +5,7 @@
  */
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { CircleHelp, Menu } from "lucide-react";
+import HorusAiAssistant from "@/components/AI/HorusAiAssistant";
 import AppSidebar, { type PageKey } from "@/components/AppSidebar/AppSidebar";
 import LoadingBar from "@/components/Loading/LoadingBar";
 import GuidedTour from "@/components/Tour/GuidedTour";
@@ -765,6 +766,12 @@ export default function App() {
           />
         </main>
       </Suspense>
+      {getStoredAuthUser()?.role?.trim().toLowerCase() === "administrador" && (
+        <HorusAiAssistant
+          key={currentUser.id}
+          page={activePage}
+        />
+      )}
       {statusDialog.Dialog}
     </div>
   );

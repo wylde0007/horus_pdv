@@ -394,3 +394,12 @@ CREATE TABLE IF NOT EXISTS ProdutoImportacoes
 ALTER TABLE Fornecedores
 ADD COLUMN IF NOT EXISTS StateRegistration
 VARCHAR(60) NOT NULL DEFAULT '';
+
+
+CREATE TABLE IF NOT EXISTS HorusAiUsage
+(
+    ScopeKey VARCHAR(150) NOT NULL,
+    UsageDay DATE NOT NULL,
+    RequestCount INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (ScopeKey, UsageDay)
+);

@@ -20,6 +20,13 @@ var corsOrigins = (builder.Configuration["Security:CorsOrigins"] ??
     .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
 
 builder.Services.AddControllers();
+
+builder.Services.AddHttpClient<
+    HORUSPDV_API.Services.AI.HorusGeminiService
+>(client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(45);
+});
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.Configure<HorusEmailOptions>(builder.Configuration.GetSection("Email"));
