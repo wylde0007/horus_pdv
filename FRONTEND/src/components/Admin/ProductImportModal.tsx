@@ -553,6 +553,8 @@ export default function ProductImportModal({
     useState<SupplierData | undefined>();
   const [recipientCnpj, setRecipientCnpj] = useState("");
   const [showExisting, setShowExisting] = useState(false);
+  const [allowDifferentRecipient, setAllowDifferentRecipient] =
+    useState(false);
   const [key, setKey] = useState("");
   const [supplier, setSupplier] = useState("");
   const [fileName, setFileName] = useState("");
@@ -577,6 +579,7 @@ export default function ProductImportModal({
     setReviewed(false);
     setSupplierData(undefined);
     setRecipientCnpj("");
+    setAllowDifferentRecipient(false);
     setSupplier("");
     setFileName("");
 
@@ -677,6 +680,7 @@ export default function ProductImportModal({
         chaveNota: key,
         fornecedor: supplier,
         destinatarioCnpj: recipientCnpj,
+        confirmarDestinatarioDiferente: allowDifferentRecipient,
         fornecedorDados: supplierData,
         items: items.map(item => ({
           code: item.code,
@@ -841,9 +845,33 @@ export default function ProductImportModal({
                     placeholder="CNPJ do destinatário da nota"
                     onChange={event => {
                       setRecipientCnpj(event.target.value);
+                      setAllowDifferentRecipient(false);
                       setReviewed(false);
                     }}
                   />
+                </label>
+                <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3">
+                  <input
+                    type="checkbox"
+                    className="mt-1"
+                    checked={allowDifferentRecipient}
+                    disabled={saving}
+                    onChange={event =>
+                      setAllowDifferentRecipient(event.target.checked)
+                    }
+                  />
+
+                  <div>
+                    <p className="text-sm font-semibold">
+                      Autorizar importação de nota com CNPJ diferente
+                    </p>
+
+                    <p className="mt-1 text-xs text-text-secondary">
+                      Confirmo que esta mercadoria deve entrar
+                      no estoque da empresa atualmente logada,
+                      mesmo que o destinatário da nota seja diferente.
+                    </p>
+                  </div>
                 </label>
               </section>
 

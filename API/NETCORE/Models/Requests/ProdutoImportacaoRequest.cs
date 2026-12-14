@@ -5,6 +5,7 @@ public class ProdutoImportacaoRequest
     public string ChaveNota { get; set; } = "";
     public string Fornecedor { get; set; } = "";
     public string DestinatarioCnpj { get; set; } = "";
+    public bool ConfirmarDestinatarioDiferente { get; set; } = false;
     public FornecedorNotaImportacao? FornecedorDados { get; set; }
     public List<ProdutoImportacaoItem> Items { get; set; } = new();
 }

@@ -257,9 +257,10 @@ public class ProdutoAB(Connection connection)
                 (await company.ExecuteScalarAsync())?.ToString()
             );
 
-            if (companyCnpj != recipientCnpj)
+            if (companyCnpj != recipientCnpj &&
+                !request.ConfirmarDestinatarioDiferente)
                 throw new InvalidOperationException(
-                    "Esta nota fiscal pertence a outra empresa."
+                    "O CNPJ do destinatário é diferente da empresa atual. Confirme a autorização de importação."
                 );
 
             // Localiza o fornecedor pelo CNPJ normalizado.

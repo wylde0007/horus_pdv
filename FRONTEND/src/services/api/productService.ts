@@ -41,6 +41,7 @@ export const productService = {
     chaveNota: string;
     fornecedor: string;
     destinatarioCnpj: string;
+    confirmarDestinatarioDiferente: boolean;
     fornecedorDados?: {
       cnpj: string;
       companyName: string;
